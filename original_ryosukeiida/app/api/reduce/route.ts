@@ -1,0 +1,3 @@
+import { NextResponse } from 'next/server';
+export const runtime='nodejs';
+export async function POST(req:Request){try{const {prompt}=await req.json();if(typeof prompt!=='string'||!prompt.trim())return NextResponse.json({error:'プロンプトを入力してください'}, {status:400});const response=await fetch('http://127.0.0.1:8000/reduce',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});const data=await response.json().catch(()=>({}));if(!response.ok)return NextResponse.json({error:data.detail||'ローカルLlamaサーバーでエラーが発生しました'}, {status:response.status});return NextResponse.json(data)}catch(e){return NextResponse.json({error:`ローカルLlamaに接続できません。READMEのPythonサーバー起動手順を確認してください。詳細: ${e instanceof Error?e.message:'不明なエラー'}`},{status:503})}}

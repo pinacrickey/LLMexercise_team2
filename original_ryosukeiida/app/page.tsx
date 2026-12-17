@@ -1,0 +1,15 @@
+'use client';
+import { useState } from 'react';
+type Candidate={text:string;tokens:number;quality:number;reason:string};
+type Result={originalTokens:number;rewrite:Candidate;extract:Candidate;selected:'rewrite'|'extract';selectionReason:string;};
+export default function Home(){
+ const [prompt,setPrompt]=useState(''); const [model,setModel]=useState('meta-llama/Llama-3.2-1B-Instruct'); const [busy,setBusy]=useState(false); const [error,setError]=useState(''); const [result,setResult]=useState<Result|null>(null);
+ async function reduce(){setBusy(true);setError('');setResult(null);try{const r=await fetch('/api/reduce',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt,model})});const d=await r.json();if(!r.ok)throw new Error(d.error||'処理に失敗しました');setResult(d);}catch(e){setError(e instanceof Error?e.message:'処理に失敗しました');}finally{setBusy(false)}}
+ const chosen=result?result[result.selected]:null; const rate=result?Math.round((1-chosen!.tokens/result.originalTokens)*100):0;
+ return <main><header><div className="brand">PT<span>·</span></div><div><p className="eyebrow">PROMPT ENGINEERING LAB</p><h1>入力トークンを、<em>賢く削る。</em></h1><p className="sub">意味を保ちながら圧縮。二つの方法を比べ、品質を評価します。</p></div></header>
+ <section className="settings"><div><label>ローカルモデル</label><input value={model} onChange={e=>setModel(e.target.value)} placeholder="meta-llama/Llama-3.2-1B-Instruct" /></div><p className="muted">Mac上で推論します。APIキーは不要です。</p></section>
+ <section className="workspace"><div className="input-head"><div><span className="step">01</span><h2>元のプロンプト</h2></div><span className="muted">日本語対応</span></div><textarea value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="短くしたいプロンプトを入力してください…"/><div className="actions"><span className="muted">指示・条件・固有名詞を保ちながら圧縮します</span><button onClick={reduce} disabled={busy||!prompt.trim()}>{busy?'候補を生成・評価中…':'二方式で削減する'} <b>→</b></button></div>{error&&<p className="error">{error}</p>}</section>
+ {result&&<><div className="summary"><div><span className="eyebrow">採用候補</span><strong>{result.selected==='rewrite'?'LLM書き換え・要約':'重要度ベースの抽出'}</strong><small>{result.selectionReason}</small></div><div className="metric"><strong>{result.originalTokens}</strong><small>元 tokens</small></div><span className="arrow">→</span><div className="metric"><strong>{chosen?.tokens}</strong><small>採用 tokens</small></div><div className="saving"><strong>−{rate}%</strong><small>削減</small></div></div>
+ <div className="cards">{(['rewrite','extract'] as const).map((k,i)=>{const c=result[k];return <article className={'candidate '+(k===result.selected?'selected':'')} key={k}><div className="candidate-title"><div><span className="step">0{i+2}</span><h2>{k==='rewrite'?'LLM書き換え・要約':'重要度ベース抽出'}</h2></div>{k===result.selected&&<span className="badge">採用</span>}</div><textarea readOnly value={c.text}/><div className="stats"><span><b>{c.tokens}</b> tokens</span><span>品質 <b>{c.quality}/5</b></span></div><p className="reason">{c.reason}</p></article>})}</div><p className="footnote">品質は指示・制約・数値の保持と意味の忠実さをLLMで評価。トークン数は指定モデルのトークナイザー基準です。</p></>}
+ <footer>日本語プロンプト圧縮の比較実験 <span>·</span> 品質を見ながら選ぶ</footer></main>
+}
