@@ -4,3 +4,4 @@ transformers>=4.45
 accelerate
 torch
 sentencepiece
+json-repair
