@@ -90,6 +90,9 @@ _KOMPRESS_MUST_KEEP_RE = re.compile(
 _KOMPRESS_MUST_KEEP_ENV = "HEADROOM_KOMPRESS_MUST_KEEP"
 KOMPRESS_BACKEND_ENV = "HEADROOM_KOMPRESS_BACKEND"
 KOMPRESS_ONNX_FILENAME_ENV = "HEADROOM_KOMPRESS_ONNX_FILENAME"
+KOMPRESS_CJK_ENV = "HEADROOM_KOMPRESS_CJK"
+
+_CJK_TEXT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 # Tokens the model reads per chunk; the tokenizer truncates each chunk here.
@@ -159,6 +162,15 @@ def _words_by_line(content: str) -> tuple[list[str], list[int]]:
             words.append(word)
             line_ids.append(line_idx)
     return words, line_ids
+
+
+def _cjk_mode_enabled() -> bool:
+    return os.environ.get(KOMPRESS_CJK_ENV, "").strip() == "1"
+
+
+def is_cjk_text_compression_enabled(content: str) -> bool:
+    """Whether opt-in CJK prose compression applies to this content."""
+    return _cjk_mode_enabled() and bool(_CJK_TEXT_RE.search(content))
 
 
 def _join_kept_words_by_line(words: list[str], line_ids: list[int], kept_ids: set[int]) -> str:
@@ -1680,6 +1692,10 @@ class KompressConfig:
             chunk_words=50,
             score_threshold=0.5,
         )
+
+    Experimental CJK compression is opt-in with ``HEADROOM_KOMPRESS_CJK=1``.
+    It routes CJK text to the local, extractive TextCrusher rather than the
+    Kompress model; evaluate Japanese output before enabling it in production.
     """
 
     device: str = "auto"
@@ -1784,20 +1800,22 @@ def payload_tokens(text: str) -> int:
 
 
 def ccr_retrieval_marker(
-    n_words: int, compressed_count: int, ccr_source: str, cache_key: str
+    n_words: int,
+    compressed_count: int,
+    ccr_source: str,
+    cache_key: str,
+    *,
+    unit_label: str = "words",
 ) -> str:
     """The retrieval marker appended after a lossy Kompress pass.
 
-    Says "words" — Kompress drops words from prose; the counts are word
-    counts. The old wording said "items", which models (and humans) read
-    as an item-structured payload that compression mangled. The source
-    line span is reported so a reader can tell content was compressed
-    away rather than absent (#2586).
+    The source line span is reported so a reader can tell content was
+    compressed away rather than absent (#2586).
     """
     source_lines = ccr_source.count("\n") + 1
     line_word = "line" if source_lines == 1 else "lines"
     return (
-        f"\n[{n_words} words compressed to {compressed_count}"
+        f"\n[{n_words} {unit_label} compressed to {compressed_count}"
         f" (from {source_lines} source {line_word})."
         " Original content preserved."
         f" Retrieve more: hash={cache_key}]"
@@ -2018,6 +2036,64 @@ class KompressCompressor(Transform):
         """True while a background thread is fetching or loading this model."""
         return is_kompress_load_in_progress(self.config.model_id)
 
+    def uses_cjk_text_crusher(self, content: str) -> bool:
+        """Whether this content can use the local CJK compressor without Kompress."""
+        return is_cjk_text_compression_enabled(content)
+
+    def _compress_cjk(
+        self,
+        content: str,
+        context: str,
+        target_ratio: float | None,
+        ccr_original: str | None,
+        record_toin: bool,
+    ) -> KompressResult:
+        try:
+            from .text_crusher import TextCrusher
+
+            result = TextCrusher().compress(content, context, target_ratio)
+        except ImportError as exc:
+            logger.warning("CJK compression requires the native TextCrusher: %s", exc)
+            return self._passthrough(content, payload_tokens(content))
+        except Exception as exc:
+            logger.warning("CJK TextCrusher failed; passing through: %s", exc)
+            return self._passthrough(content, payload_tokens(content))
+
+        compressed = result.compressed
+        original_tokens = result.original_tokens
+        compressed_tokens = result.compressed_tokens
+        if compressed == content or compressed_tokens >= original_tokens:
+            return self._passthrough(content, original_tokens)
+
+        cache_key: str | None = None
+        if self.config.enable_ccr:
+            ccr_source = ccr_original if ccr_original is not None else content
+            ccr_source_tokens = payload_tokens(ccr_source)
+            gate: dict[str, bool] = {} if record_toin else {"record_toin": False}
+            cache_key = self._store_in_ccr(ccr_source, compressed, ccr_source_tokens, **gate)
+            if cache_key:
+                marked = compressed + ccr_retrieval_marker(
+                    result.total_segments,
+                    result.kept_segments,
+                    ccr_source,
+                    cache_key,
+                    unit_label="segments",
+                )
+                original_tokens, compressed_tokens = payload_token_counts(content, marked)
+                if compressed_tokens >= original_tokens:
+                    return self._passthrough(content, original_tokens)
+                compressed = marked
+
+        return KompressResult(
+            compressed=compressed,
+            original=content,
+            original_tokens=original_tokens,
+            compressed_tokens=compressed_tokens,
+            compression_ratio=compressed_tokens / original_tokens if original_tokens else 1.0,
+            cache_key=cache_key,
+            model_used="headroom-text-crusher-cjk",
+        )
+
     def compress(
         self,
         content: str,
@@ -2060,6 +2136,15 @@ class KompressCompressor(Transform):
             KompressResult with compressed text.
         """
         t_deadline = time.perf_counter() if _deadline_started_at is None else _deadline_started_at
+        if self.uses_cjk_text_crusher(content):
+            return self._compress_cjk(
+                content,
+                context or question or "",
+                target_ratio,
+                ccr_original,
+                record_toin,
+            )
+
         words, line_ids = _words_by_line(content)
         n_words = len(words)
 
@@ -2307,7 +2392,10 @@ class KompressCompressor(Transform):
                     # compressed away rather than absent — "items" counts words, which
                     # does not map to lines and reads as evidence of absence (#2586).
                     marked = compressed + ccr_retrieval_marker(
-                        n_words, compressed_count, ccr_source, cache_key
+                        n_words,
+                        compressed_count,
+                        ccr_source,
+                        cache_key,
                     )
                     original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
@@ -2482,6 +2570,32 @@ class KompressCompressor(Transform):
             ccr_sources: list[str | None] = list(ccr_originals)
         else:
             ccr_sources = [None] * n
+
+        if _cjk_mode_enabled() and any(_CJK_TEXT_RE.search(c) for c in contents):
+            cap_ends_at = (
+                None
+                if _time_budget_cap_seconds is None
+                else time.monotonic() + _time_budget_cap_seconds
+            )
+            results: list[KompressResult] = []
+            for content, ratio, ccr_source in zip(contents, ratios, ccr_sources, strict=True):
+                remaining = (
+                    None if cap_ends_at is None else max(0.0, cap_ends_at - time.monotonic())
+                )
+                results.append(
+                    self.compress(
+                        content,
+                        context=context,
+                        content_type=content_type,
+                        question=question,
+                        target_ratio=ratio,
+                        ccr_original=ccr_source,
+                        record_toin=record_toin,
+                        _deadline_started_at=t_deadline,
+                        _time_budget_cap_seconds=remaining,
+                    )
+                )
+            return results
 
         if getattr(self, "_degraded_reason", None) is not None:
             return [self._passthrough(c, len(c.split())) for c in contents]
@@ -2749,7 +2863,10 @@ class KompressCompressor(Transform):
                     # compressed away rather than absent — "items" counts words, which
                     # does not map to lines and reads as evidence of absence (#2586).
                     marked = compressed + ccr_retrieval_marker(
-                        n_words, compressed_count, ccr_source, cache_key
+                        n_words,
+                        compressed_count,
+                        ccr_source,
+                        cache_key,
                     )
                     original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
@@ -2836,6 +2953,8 @@ class KompressCompressor(Transform):
         return True  # Conservative default: sequential
 
     def _passthrough(self, content: str, n_words: int) -> KompressResult:
+        if _cjk_mode_enabled() and _CJK_TEXT_RE.search(content):
+            n_words = payload_tokens(content)
         return KompressResult(
             compressed=content,
             original=content,
@@ -2862,9 +2981,11 @@ class KompressCompressor(Transform):
             role = message.get("role", "")
             content = message.get("content", "")
 
-            if not isinstance(content, str) or len(content.split()) < max(
-                10, self.config.min_input_words
-            ):
+            if not isinstance(content, str):
+                transformed.append(message)
+                continue
+            cjk_enabled = _cjk_mode_enabled() and bool(_CJK_TEXT_RE.search(content))
+            if not cjk_enabled and len(content.split()) < max(10, self.config.min_input_words):
                 transformed.append(message)
                 continue
 

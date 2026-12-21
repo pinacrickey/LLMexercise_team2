@@ -221,6 +221,16 @@ def _estimate_tokens(text: str) -> int:
     return max(1, _TOKEN_ESTIMATOR.count_text(text))
 
 
+def _below_min_tokens_without_cjk_override(content: str, tokens: int, minimum: int) -> bool:
+    if tokens >= minimum:
+        return False
+    if os.environ.get("HEADROOM_KOMPRESS_CJK", "").strip() != "1":
+        return True
+    from .kompress_compressor import is_cjk_text_compression_enabled
+
+    return not is_cjk_text_compression_enabled(content)
+
+
 #: Share of the outer compression timeout the ML stage may consume. The
 #: remainder has to cover this request's non-ML work AND the overrun of the one
 #: ML call that can still be running when the ceiling is reached -- the worker
@@ -5739,10 +5749,12 @@ class ContentRouter(Transform):
         question: str | None = None,
         target_ratio: float | None = None,
     ) -> tuple[str, int]:
-        """ML-based compression using Kompress.
+        """Compress with Kompress, or opt-in TextCrusher for CJK prose.
 
         Kompress (ModernBERT, trained on 330K structured tool outputs)
-        auto-downloads from HuggingFace on first use. No heuristic fallback.
+        auto-downloads from HuggingFace on first use. With
+        ``HEADROOM_KOMPRESS_CJK=1``, CJK prose instead uses the local,
+        extractive TextCrusher and does not require the Kompress model.
 
         Custom/workflow XML tags (<system-reminder>, <tool_call>, <thinking>)
         are protected before compression and restored after.  Standard HTML
@@ -5912,8 +5924,25 @@ class ContentRouter(Transform):
 
         if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
             compressor = self._get_kompress()
+            if (
+                os.environ.get("HEADROOM_KOMPRESS_CJK", "").strip() == "1"
+                and getattr(self, "_runtime_kompress_model", None) != "disabled"
+            ):
+                from .kompress_compressor import (
+                    KompressCompressor,
+                    KompressConfig,
+                    is_cjk_text_compression_enabled,
+                )
+
+                supports_cjk = callable(getattr(compressor, "uses_cjk_text_crusher", None))
+                if is_cjk_text_compression_enabled(text_to_compress) and not supports_cjk:
+                    compressor = KompressCompressor(
+                        config=KompressConfig(enable_ccr=self.config.ccr_inject_marker)
+                    )
             if compressor:
-                if not compressor.is_ready():
+                cjk_ready = getattr(compressor, "uses_cjk_text_crusher", None)
+                can_compress_without_model = callable(cjk_ready) and cjk_ready(text_to_compress)
+                if not compressor.is_ready() and not can_compress_without_model:
                     compressor.ensure_background_load()
                     # Surface once per ContentRouter instance that requests pass
                     # through uncompressed. While a thread is still fetching or
@@ -7663,7 +7692,10 @@ class ContentRouter(Transform):
                     _diag[i] = f"protected:{role}_message"
                 continue
 
-            if not content or tokenizer.count_text(content) < min_tokens:
+            message_tokens = tokenizer.count_text(content) if content else 0
+            if not content or _below_min_tokens_without_cjk_override(
+                content, message_tokens, min_tokens
+            ):
                 # Skip small content
                 result_slots[i] = message
                 route_counts["small"] += 1
