@@ -9,7 +9,10 @@ wrapper only keeps the Python-facing interface stable for ContentRouter + tests.
 TextCrusher is the request-path-safe alternative to ModernBERT (kompress) for
 large plain text: ~milliseconds instead of minutes. Extractive -- the kept
 sentences are verbatim words (each segment trimmed, re-joined with newlines),
-never paraphrased; it selects, it does not rewrite.
+never paraphrased; it selects, it does not rewrite. For CJK text, the first
+segment and segments with recognized task/constraint cues are protected,
+recency has less influence, and an overlong sentence without a safe split point
+passes through unchanged.
 """
 
 from __future__ import annotations

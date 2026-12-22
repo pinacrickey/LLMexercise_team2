@@ -1,10 +1,11 @@
 //! TextCrusher: fast deterministic extractive prose compressor (Phase 2, #1171).
 //!
 //! Splits prose into sentence segments, scores each by recency + query
-//! relevance + structural salience, suppresses near-duplicates via a global
-//! word-shingle index, and keeps the top segments (in original order) up to a
-//! target ratio. Output is extractive: the kept sentences are verbatim words
-//! (each segment trimmed, re-joined with `\n`) -- no invented words, no rewrite.
+//! relevance + structural salience, preserves CJK instruction anchors,
+//! suppresses near-duplicates via a global word-shingle index, and keeps the
+//! top segments (in original order) up to a target ratio. Output is extractive:
+//! the kept sentences are verbatim words (each segment trimmed, re-joined with
+//! `\n`) -- no invented words, no rewrite.
 //!
 //! The relevance term REUSES the shared [`BM25Scorer`](crate::relevance) for
 //! non-CJK text. CJK has no spaces/ASCII terminators, so CJK-bearing input takes
@@ -122,12 +123,16 @@ impl TextCrusher {
         let cfg = &self.config;
         let ratio = target_ratio.unwrap_or(cfg.target_ratio).clamp(0.05, 1.0);
 
-        let segments = split_segments(content);
+        let segments = match split_segments(content) {
+            Ok(segments) => segments,
+            Err(n_segments) => return Self::passthrough(content, n_segments),
+        };
         if segments.len() < cfg.min_segments_for_crush {
             return Self::passthrough(content, segments.len());
         }
 
         let n = segments.len();
+        let cjk_content = segments.iter().any(|s| s.chars().any(is_cjk));
         let total_chars: usize = segments.iter().map(|s| s.len()).sum();
         // .max(1) so a tiny input never truncates the budget to 0 (which would
         // admit nothing and silently fall back to a 100% passthrough).
@@ -164,8 +169,11 @@ impl TextCrusher {
                 (words.iter().filter(|w| is_salient(w)).count(), words.len())
             };
             let salience = salient as f64 / (word_count as f64 + 1.0);
+            // CJK prompts often put the task first and details later. Keep
+            // position as a weak tie-breaker instead of letting it dominate.
+            let recency_weight = cfg.w_recency * if cjk_content { 0.25 } else { 1.0 };
             let mut score =
-                cfg.w_recency * recency + cfg.w_relevance * rel + cfg.w_salience * salience;
+                recency_weight * recency + cfg.w_relevance * rel + cfg.w_salience * salience;
             if segments[i].len() < cfg.min_segment_chars {
                 score *= 0.25;
             }
@@ -185,7 +193,22 @@ impl TextCrusher {
         let mut seen: HashSet<String> = HashSet::new();
         let mut kept_chars = 0usize;
         let mut kept_count = 0usize;
+
+        if cjk_content {
+            for (i, segment) in segments.iter().enumerate() {
+                if is_mandatory_segment(segment, i) {
+                    kept[i] = true;
+                    kept_count += 1;
+                    kept_chars += segment.len();
+                    seen.extend(shingles(&seg_tokens[i], 3));
+                }
+            }
+        }
+
         for &i in &order {
+            if kept[i] {
+                continue;
+            }
             if kept_chars >= target_chars {
                 break;
             }
@@ -233,11 +256,11 @@ impl TextCrusher {
 
 /// Sentence/line segmentation, dispatched on content: ICU for CJK-bearing text,
 /// the original ASCII splitter otherwise (byte-identical to before).
-fn split_segments(text: &str) -> Vec<String> {
+fn split_segments(text: &str) -> Result<Vec<String>, usize> {
     if text.chars().any(is_cjk) {
         split_segments_icu(text)
     } else {
-        split_segments_ascii(text)
+        Ok(split_segments_ascii(text))
     }
 }
 
@@ -273,7 +296,7 @@ fn split_segments_ascii(text: &str) -> Vec<String> {
 }
 
 /// CJK path: ICU/UAX#29 sentence boundaries per line, then the length fallback.
-fn split_segments_icu(text: &str) -> Vec<String> {
+fn split_segments_icu(text: &str) -> Result<Vec<String>, usize> {
     let seg = *SENTENCE_SEGMENTER;
     let mut out = Vec::new();
     for line in text.split('\n') {
@@ -298,14 +321,16 @@ fn split_segments_icu(text: &str) -> Vec<String> {
             }
         }
     }
-    apply_length_fallback(out)
+    let n_segments = out.len();
+    apply_length_fallback(out).ok_or(n_segments)
 }
 
-/// Mandatory terminator-sparse fallback: split any over-long CJK-bearing segment
-/// on whitespace / CJK secondary punctuation, then a hard char cap.
-fn apply_length_fallback(segs: Vec<String>) -> Vec<String> {
+/// Split long CJK sentences only at explicit clause/word boundaries.
+/// Returning None asks the caller to preserve the original rather than cut
+/// through a sentence at an arbitrary character offset.
+fn apply_length_fallback(segs: Vec<String>) -> Option<Vec<String>> {
     let cap = 60usize;
-    let hard = 40usize;
+    let min_clause = 20usize;
     let mut out = Vec::new();
     for s in segs {
         if s.chars().count() <= cap || !s.chars().any(is_cjk) {
@@ -313,24 +338,35 @@ fn apply_length_fallback(segs: Vec<String>) -> Vec<String> {
             continue;
         }
         let mut piece = String::new();
+        let mut piece_chars = 0usize;
+        let mut piece_count = 0usize;
         for c in s.chars() {
             piece.push(c);
-            let n = piece.chars().count();
-            let soft = c.is_whitespace() || matches!(c, '、' | '，' | '；' | '：' | '·' | '…');
-            if (soft && n >= hard / 2) || n >= hard {
+            piece_chars += 1;
+            let punctuation = matches!(c, '、' | '，' | '；' | '：' | '·' | '…' | ',' | ';' | ':');
+            if punctuation || (c.is_whitespace() && piece_chars >= min_clause) {
                 let t = piece.trim();
                 if !t.is_empty() {
                     out.push(t.to_string());
+                    piece_count += 1;
                 }
                 piece.clear();
+                piece_chars = 0;
             }
+        }
+        if piece_chars > cap {
+            return None;
         }
         let t = piece.trim();
         if !t.is_empty() {
             out.push(t.to_string());
+            piece_count += 1;
+        }
+        if piece_count < 2 {
+            return None;
         }
     }
-    out
+    Some(out)
 }
 
 /// Word-unit tokenization for shingles/relevance, dispatched on content: ICU
@@ -503,6 +539,70 @@ fn is_salient(word: &str) -> bool {
     false
 }
 
+const MANDATORY_CUES: &[&str] = &[
+    "必ず",
+    "絶対",
+    "厳守",
+    "以内",
+    "以上",
+    "以下",
+    "未満",
+    "超過",
+    "禁止",
+    "しない",
+    "できない",
+    "なく",
+    "避け",
+    "作成",
+    "作って",
+    "書いて",
+    "紹介",
+    "要約",
+    "まとめ",
+    "読ん",
+    "貼り付け",
+    "生成",
+    "回答",
+    "教えて",
+    "出力",
+    "箇条書",
+    "ハッシュタグ",
+    "文字数",
+    "ターゲット",
+    "対象",
+    "向け",
+    "トーン",
+    "条件",
+    "形式",
+    "商品",
+    "製品",
+    "ください",
+    "してほしい",
+    "お願い",
+    "指示",
+    "制約",
+    "必須",
+    "必要",
+    "指定",
+    "must",
+    "never",
+    "do not",
+    "don't",
+    "at most",
+    "at least",
+];
+
+fn is_mandatory_segment(segment: &str, index: usize) -> bool {
+    if index == 0 || segment.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+
+    let lower = segment.to_lowercase();
+    MANDATORY_CUES.iter().any(|cue| lower.contains(cue))
+        || lower.contains("within")
+        || lower.contains("no more than")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,7 +643,7 @@ mod tests {
     #[test]
     fn cjk_splits_on_full_width_terminators() {
         let zh = "今天天气很好。我们去公园散步。然后回家吃饭。下午还要开会。晚上看电影。";
-        let segs = split_segments(zh);
+        let segs = split_segments(zh).expect("short CJK sentences have safe boundaries");
         assert!(
             segs.len() >= 4,
             "expected multiple CJK sentences, got {segs:?}"
@@ -554,15 +654,22 @@ mod tests {
     }
 
     #[test]
-    fn cjk_terminator_sparse_length_fallback() {
-        // a long flowing CJK run with NO terminators must STILL split (the fallback)
-        let zh = "机器学习模型从数据中学习特征并识别模式进行预测的系统会不断地调整参数\
-                  以最小化误差从而提升准确率这是一段很长的没有任何标点的中文用来测试兜底\
-                  切分是否生效以及能否产生多个段落供后续打分与去重使用确保不会整段透传";
-        assert!(
-            split_segments(zh).len() >= 2,
-            "terminator-sparse CJK must still split into multiple segments"
-        );
+    fn cjk_long_sentences_split_at_clause_punctuation() {
+        let sentence = "第一の条件を説明します、第二の条件を説明します、第三の条件を説明します、第四の条件を説明します。".repeat(2);
+        let segments = apply_length_fallback(vec![sentence.clone()])
+            .expect("clause punctuation provides safe split points");
+        assert!(segments.len() >= 2);
+        assert_eq!(segments.concat(), sentence);
+    }
+
+    #[test]
+    fn cjk_long_sentence_without_safe_boundary_is_passthrough() {
+        let sentence = "机器学习模型从数据中学习特征并识别模式进行预测的系统会不断地调整参数以最小化误差从而提升准确率这是一段很长的没有任何标点的中文用于验证不安全切分时保留原文而不是任意截断";
+        assert!(split_segments(sentence).is_err());
+
+        let result = TextCrusher::default().compress(sentence, "", None);
+        assert_eq!(result.compressed, sentence);
+        assert_eq!(result.compression_ratio, 1.0);
     }
 
     #[test]
@@ -627,7 +734,13 @@ mod tests {
             tokens(ko).len() >= 4,
             "Korean must yield multiple tokens via ICU"
         );
-        assert!(split_segments(ko).len() >= 2, "Korean sentences must split");
+        assert!(
+            split_segments(ko)
+                .expect("Korean sentence boundaries are safe")
+                .len()
+                >= 2,
+            "Korean sentences must split"
+        );
     }
 
     #[test]
@@ -641,8 +754,55 @@ mod tests {
             "Japanese must split into multiple ICU tokens"
         );
         assert!(
-            split_segments(ja).len() >= 2,
+            split_segments(ja)
+                .expect("Japanese sentence boundaries are safe")
+                .len()
+                >= 2,
             "Japanese sentences must split on 。"
+        );
+    }
+
+    #[test]
+    fn cjk_mandatory_instructions_survive_a_tight_budget() {
+        let content = "あなたは専門家です。X投稿文を作成します。必ず140文字以内にします。対象は30代の会社員です。商品は無添加です。これから貼り付けるメールの文章を、私に代わって読んで要点をまとめます。文体は明るくします。ハッシュタグを2つ付けます。最後の補足です。";
+        let result = TextCrusher::default().compress(content, "", Some(0.1));
+
+        for required in [
+            "あなたは専門家です。",
+            "X投稿文を作成します。",
+            "必ず140文字以内にします。",
+            "対象は30代の会社員です。",
+            "商品は無添加です。",
+            "これから貼り付けるメールの文章を、私に代わって読んで要点をまとめます。",
+            "ハッシュタグを2つ付けます。",
+        ] {
+            assert!(
+                result.compressed.contains(required),
+                "mandatory segment was dropped: {required}\n{}",
+                result.compressed
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_recency_is_weak_enough_to_keep_an_early_salient_segment() {
+        let content = [
+            "これは最初の説明です。",
+            "ERRORが発生しました。",
+            "今日は天気が良いです。",
+            "公園で散歩をしました。",
+            "昼食を食べて仕事に戻りました。",
+            "電車で駅まで移動しました。",
+            "本を読んで過ごしました。",
+            "最後に予定を確認しました。",
+        ]
+        .join("");
+
+        let result = TextCrusher::default().compress(&content, "", Some(0.3));
+        assert!(
+            result.compressed.contains("ERRORが発生しました。"),
+            "an early salient segment should not lose only because it is early:\n{}",
+            result.compressed
         );
     }
 
